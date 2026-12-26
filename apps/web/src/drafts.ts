@@ -34,4 +34,7 @@ export function bindDraft(
   });
 }
 
-export const clearDraft = (key: string, store: DraftStorage): void => store.removeItem(key);
+// A live re-render or another tab may have saved newer text during the POST.
+export function clearDraft(key: string, store: DraftStorage, submitted: string): void {
+  if (store.getItem(key) === submitted) store.removeItem(key);
+}

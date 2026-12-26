@@ -117,10 +117,47 @@ itself (workspace databases living under protected folders still need it).
 bun run web          # → http://localhost:1776 (AMT_PORT to change)
 ```
 
-One kanban board across every registered workspace (`amt ws list`), live-updating via SSE
-whenever any process writes — CLI, MCP agent, or another browser tab. The web app has zero
-npm runtime dependencies and never writes the database directly: reads are direct SQLite,
-mutations shell out to `amt --json`, so business logic lives in exactly one place.
+The sidebar switches between registered workspaces (`amt ws list`). **Inbox**
+shows open issues across all of them. Each workspace has its own live board
+and review queue. The web app reads SQLite directly and sends writes through
+`amt --json`. In a checkout, `bun run web` uses the newest local debug or
+release build. Set `AMT_BIN` to choose a specific executable.
+
+### Board and saved views
+
+Start with open work. Use **Show closed** to include Done and Canceled,
+switch between **Board** and **List**, or turn on **Compact** to fit more
+issues on screen. Select a card or row to open the issue drawer. Escape
+returns you to your place. Drag cards between columns or use the status
+field in the drawer.
+
+Combine title or ID search with project, label, priority, assignee, status
+and availability filters. **Ready to claim** includes unblocked Todo and
+Backlog issues without a claim and recoverable expired claims in In Progress.
+Personal cooldowns still apply when claiming.
+
+**Save view** remembers these filters, layout and density for this workspace
+in this browser. Reopen a named view from the sidebar. After changing it,
+**Edit view** updates, renames or deletes it and **Save as** keeps both versions.
+**Reset** clears the filters. Live updates always use the current filters.
+
+### Human review
+
+Press **R** or open **Review** to see In Review issues by priority, oldest
+created first within each priority. Inspect the submission, latest linked
+handoff, decisions, dependencies and activity. **Approve** moves the issue
+to Done with an optional comment. **Request changes** requires feedback
+and returns it to Todo. If the issue changes while the confirmation is open,
+the board asks you to review it again and keeps your draft.
+
+The verdict and status change are recorded together using the board process's
+Ametrite identity. This is a local review workflow with no separate reviewer
+accounts or permissions. The same actions are available from the CLI.
+
+```sh
+amt review AMT-1 approve -m "Verified the refresh path"
+amt review AMT-2 request-changes -m "Cover expired sessions in the tests"
+```
 
 ## Using it with AI agents
 
@@ -131,6 +168,10 @@ commits):
 ```sh
 claude mcp add ametrite -- amt mcp
 ```
+
+For `list_issues` and `claim_next_issue`, the MCP filters `label` and
+`not_label` accept comma-separated strings or arrays of strings. All included
+labels must match. Any excluded label removes the issue from consideration.
 
 **Claude Code skill** — this repo ships `.claude/skills/ametrite/`, picked up automatically
 inside the repo (copy to `~/.claude/skills/` for global use). It teaches agents the claim
@@ -163,8 +204,9 @@ throughput, cycle time, and a claim-integrity audit.
 | Command | Purpose |
 |---|---|
 | `amt init` | Create `.ametrite/ametrite.db` workspace in the current directory |
-| `amt issue create/list/show/update/comment` | Issue CRUD (labels, projects, parents, due dates) |
+| `amt issue create/list/show/update/comment` | Issue CRUD (labels, projects, parents, due dates). Create and update apply `--blocks` and `--blocked-by` atomically with the issue fields |
 | `amt comment <key> -m …` | Comment on an issue — top-level alias of `amt issue comment` (same flags, same `--json`) |
+| `amt review` | Approve an In Review issue or request changes with feedback. Pair `--expected-updated-at` and `--expected-seq` to check the displayed version. |
 | `amt claim` / `amt release` | Atomic claim-loop primitives (`--peek`, `--project`, `--label` (repeatable: all must match), `--not-label`, `--all-workspaces`). Operator resets: `release --force --no-cooldown`. Only a lease's holder can change its issue's status (`issue update --force` overrides); leaving in_progress ends the lease |
 | `amt dep add/rm/list` | Blocker → blocked dependencies (cycle-checked; blocked issues aren't claimable) |
 | `amt decide` / `amt decision list/show` | Record ADR-style decisions against issues; supersede old ones |

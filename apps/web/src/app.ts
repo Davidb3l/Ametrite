@@ -2,54 +2,23 @@
 
 import { ago, agoLabel } from "./time";
 import { bindDraft, clearDraft, draftKey } from "./drafts";
-import { labelCounts, visibleLabels, withLabel } from "./labels";
-
-type Issue = {
-  id: string; title: string; status: string; priority: string;
-  project?: string; assignee?: string; parent?: string; due?: string;
-  labels: string[]; claimed_by?: string; claim_expires_at?: string;
-  created_at: string; updated_at: string; body?: string;
-  blocked?: number | boolean;
-  blockers?: DocRef[]; blocks?: DocRef[];
-  activity?: Activity[]; backlinks?: DocRef[]; decisions?: Decision[];
-};
-type Decision = {
-  id: string; title: string; resolves: string; status: string; superseded_by?: string;
-};
-type Activity = { seq: number; at: string; author: string; kind: string; body: string };
-type DocRef = { id: string; type: string; title: string };
-
-const STATUSES = ["backlog", "todo", "in_progress", "in_review", "done", "canceled"];
-const STATUS_LABEL: Record<string, string> = {
-  backlog: "Backlog", todo: "Todo", in_progress: "In Progress",
-  in_review: "In Review", done: "Done", canceled: "Canceled",
-};
-const PRIORITIES = ["urgent", "high", "medium", "low", "none"];
+import { type Issue, type Activity, type DocRef, STATUSES, STATUS_LABEL, PRIORITIES, esc, h, prioSvg, isStale, icon } from "./ui";
+import { createReviews, reviewSummary } from "./review";
+import { createBoard } from "./board";
 
 const main = document.getElementById("main")!;
 let projects: DocRef[] = [];
-let boardFilter: { project?: string; label?: string } = {};
-let allLabelChips = false; // the board's "+N more" label toggle
 let workspaces: any[] = [];
 let currentWs = localStorage.getItem("amt-ws") ?? "";
 
 // ---------- utilities ----------
-function esc(s: string): string {
-  return s.replace(/[&<>"']/g, (c) =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
-}
-
-function h(html: string): DocumentFragment {
-  const t = document.createElement("template");
-  t.innerHTML = html.trim();
-  return t.content;
-}
-
-function toast(msg: string) {
+function toast(msg: string, success = false) {
   const el = document.createElement("div");
-  el.className = "toast-msg";
+  el.className = success ? "toast-msg success" : "toast-msg";
   el.textContent = msg;
-  document.getElementById("toast")!.appendChild(el);
+  const toasts = document.getElementById("toast")!;
+  (drawer?.open ? drawer : document.body).append(toasts);
+  toasts.appendChild(el);
   setTimeout(() => el.remove(), 4200);
 }
 
@@ -57,11 +26,18 @@ async function api(path: string, init?: RequestInit): Promise<any> {
   if (currentWs) {
     path += (path.includes("?") ? "&" : "?") + "ws=" + encodeURIComponent(currentWs);
   }
-  const res = await fetch(path, init);
+  // Modal forms display write errors inline, including after live refreshes.
+  const inlineError = init?.method && document.querySelector("dialog[open] form");
+  const res = await fetch(path, init).catch((error) => {
+    const message = "Could not reach the board. Check your connection and try again.";
+    if (!inlineError) toast(message);
+    throw new Error(message, { cause: error });
+  });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    toast(data.error ?? `request failed (${res.status})`);
-    throw new Error(data.error ?? String(res.status));
+    const message = data.error ?? `Request failed (${res.status})`;
+    if (!inlineError) toast(message);
+    throw new Error(message);
   }
   return data;
 }
@@ -70,26 +46,6 @@ const post = (path: string, body: any) =>
   api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 const patch = (path: string, body: any) =>
   api(path, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-
-function prioSvg(p: string): string {
-  return `<svg class="prio p-${p}" viewBox="0 0 14 14" aria-label="${p}">
-    <rect class="b1" x="1" y="8" width="3" height="5" rx="1"/>
-    <rect class="b2" x="5.5" y="5" width="3" height="8" rx="1"/>
-    <rect class="b3" x="10" y="2" width="3" height="11" rx="1"/>
-  </svg>`;
-}
-
-function isStale(i: Issue): boolean {
-  return !!i.claimed_by && !!i.claim_expires_at && Date.parse(i.claim_expires_at) < Date.now();
-}
-
-// Small chain-link glyph shown on cards with an open blocker (R3): this issue
-// can't be claimed until the blocker closes.
-function chainIcon(): string {
-  return `<svg class="chain" viewBox="0 0 16 16" aria-label="blocked by an open issue"><title>blocked — waiting on an open blocker</title>
-    <path d="M6.5 9.5 9.5 6.5M5.8 10.9l-1 1a2.4 2.4 0 0 1-3.4-3.4l2-2a2.4 2.4 0 0 1 3.4 0M10.2 5.1l1-1a2.4 2.4 0 0 1 3.4 3.4l-2 2a2.4 2.4 0 0 1-3.4 0" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-  </svg>`;
-}
 
 // ---------- tiny markdown renderer (escape first, then transform) ----------
 function md(src: string): string {
@@ -160,7 +116,12 @@ async function render() {
   document.querySelectorAll("nav a").forEach((a) =>
     a.classList.toggle("active", (a as HTMLAnchorElement).dataset.nav === r.view));
   try {
-    if (r.view === "board") await renderBoard();
+    board.sidebar();
+    if (r.view === "board") {
+      if (drawer?.open) refreshDrawer();
+      await board.render();
+    }
+    else if (r.view === "review") await renderReview(r.arg);
     else if (r.view === "inbox") await renderInbox();
     else if (r.view === "issue" && r.arg) await renderIssue(r.arg);
     else if (r.view === "notes") await renderNotes(r.arg);
@@ -174,7 +135,7 @@ async function render() {
   } catch (e) {
     // toast already shown by api()
   }
-  if (refocus) {
+  if (refocus && !ae?.isConnected && document.activeElement === document.body) {
     const el = main.querySelector(`#${CSS.escape(refocus.id)}`) as HTMLTextAreaElement | null;
     if (el) {
       el.focus();
@@ -193,9 +154,10 @@ async function crossWorkspace(arg: string) {
   const target = workspaces.find((w) => w.alias === alias);
   if (!target) { toast(`workspace “${alias}” not registered`); location.hash = "#/inbox"; return; }
   if (alias !== currentWs) {
+    main.replaceChildren();
     currentWs = alias;
     localStorage.setItem("amt-ws", currentWs);
-    boardFilter = {}; // filters belong to the workspace they were set in
+    board.setWorkspace(currentWs);
     await loadSidebar();
   }
   location.hash = key ? `#/doc/${encodeURIComponent(key)}` : "#/board";
@@ -209,115 +171,75 @@ async function renderDocRedirect(id: string) {
 }
 
 // ---------- board ----------
-async function renderBoard() {
-  const params = new URLSearchParams({ all: "1" });
-  if (boardFilter.project) params.set("project", boardFilter.project);
-  const issues: Issue[] = await api(`/api/issues?${params}`);
-  // AMT-44: the label filter runs over the issues already fetched, so the chip
-  // counts (all labels in this view) and the column counts always agree.
-  const shown = withLabel(issues, boardFilter.label);
-  const byStatus: Record<string, Issue[]> = {};
-  for (const s of STATUSES) byStatus[s] = [];
-  for (const i of shown) (byStatus[i.status] ??= []).push(i);
+const board = createBoard({
+  main, projects: () => projects, isBoard: () => route().view === "board",
+  load: () => api("/api/issues?all=1"), open: openDrawer, create: issueDialog,
+  move: (id, status) => patch(`/api/issues/${encodeURIComponent(id)}`, { status }),
+  form: showForm, warn: toast,
+});
+const renderReview = createReviews({
+  main, workspace: () => currentWs, api, post, form: showForm,
+  detail: (target, issue) => paintIssue(target, issue, "review"),
+  refresh: () => { loadSidebar(); render(); },
+  notify: message => toast(message, true),
+});
 
-  const { shown: chipLabels, hidden } = visibleLabels(labelCounts(issues, boardFilter.label), boardFilter.label, allLabelChips);
-  const chips = chipLabels
-    .map((c) => `<span class="chip ${c.label === boardFilter.label ? "on" : ""} ${c.label === "bug" ? "chip-bug" : ""}"
-        data-label="${esc(c.label)}" title="${c.label === boardFilter.label ? "Show all issues" : `Only issues labeled ${esc(c.label)}`}">${esc(c.label)} <span class="n">${c.count}</span></span>`)
-    .join("") +
-    (hidden ? `<span class="chip more" id="more-labels">+${hidden} more</span>`
-      : allLabelChips ? `<span class="chip more" id="more-labels">fewer</span>` : "");
-  const title = [boardFilter.project, boardFilter.label].filter(Boolean).map((t) => ` · ${esc(t!)}`).join("");
-
-  main.innerHTML = "";
-  main.append(h(`
-    <div class="topbar">
-      <h1>Board${title}</h1>
-      ${title ? '<a class="crumb" href="#/board" id="clear-filter">clear filter ✕</a>' : ""}
-      <div class="spacer"></div>
-      <button class="primary" id="new-issue">＋ New issue</button>
-    </div>
-    <div class="content board-wrap">
-      ${chips ? `<div class="filter-chips board-chips" id="label-chips">${chips}</div>` : ""}
-      <div class="board" id="board"></div>
-    </div>
-  `));
-  main.querySelector("#clear-filter")?.addEventListener("click", () => { boardFilter = {}; renderBoard(); });
-  main.querySelector("#more-labels")?.addEventListener("click", () => { allLabelChips = !allLabelChips; renderBoard(); });
-  main.querySelectorAll<HTMLElement>("#label-chips .chip[data-label]").forEach((chip) =>
-    chip.addEventListener("click", () => {
-      const label = chip.dataset.label!;
-      boardFilter = { ...boardFilter, label: boardFilter.label === label ? undefined : label };
-      renderBoard();
-    }));
-  main.querySelector("#new-issue")!.addEventListener("click", () => issueDialog());
-
-  const board = main.querySelector("#board")!;
-  const CHUNK = 60; // render in windows so a 1k-issue column stays snappy
-  for (const status of STATUSES) {
-    const col = document.createElement("div");
-    col.className = "column";
-    col.innerHTML = `
-      <div class="col-head">
-        <span class="st-dot" style="background:var(--st-${status})"></span>
-        ${STATUS_LABEL[status]}
-        <span class="count">${byStatus[status].length}</span>
-        <button class="add" title="New issue in ${STATUS_LABEL[status]}">＋</button>
-      </div>
-      <div class="col-body" data-status="${status}"></div>`;
-    col.querySelector(".add")!.addEventListener("click", () => issueDialog(status));
-    const body = col.querySelector(".col-body")! as HTMLElement;
-    const issues = byStatus[status];
-    // Progressive windowing: render the first CHUNK, append more as the column
-    // scrolls — keeps initial DOM small for very large boards.
-    let rendered = 0;
-    const renderMore = () => {
-      const slice = issues.slice(rendered, rendered + CHUNK);
-      for (const issue of slice) body.appendChild(card(issue));
-      rendered += slice.length;
-    };
-    renderMore();
-    if (issues.length > CHUNK) {
-      body.addEventListener("scroll", () => {
-        if (rendered < issues.length && body.scrollTop + body.clientHeight > body.scrollHeight - 400) renderMore();
-      });
-    }
-    body.addEventListener("dragover", (e) => { e.preventDefault(); body.classList.add("drop-target"); });
-    body.addEventListener("dragleave", () => body.classList.remove("drop-target"));
-    body.addEventListener("drop", (e) => {
-      e.preventDefault();
-      body.classList.remove("drop-target");
-      const id = e.dataTransfer!.getData("text/amt-issue");
-      const el = draggedCard;
-      if (!id || !el) return;
-      const from = el.dataset.status!;
-      if (from === status) return;
-      // Optimistic: move the card + fix the counts immediately, then confirm.
-      const prevCol = el.parentElement as HTMLElement;
-      body.appendChild(el);
-      el.dataset.status = status;
-      bumpCount(board, from, -1);
-      bumpCount(board, status, +1);
-      patch(`/api/issues/${encodeURIComponent(id)}`, { status }).catch(() => {
-        // rollback on failure
-        prevCol.appendChild(el);
-        el.dataset.status = from;
-        bumpCount(board, from, +1);
-        bumpCount(board, status, -1);
-      });
-    });
-    board.appendChild(col);
-  }
+let drawer: HTMLDialogElement | undefined;
+let drawerGeneration = 0;
+function openDrawer(id: string) {
+  const panel = document.createElement("dialog");
+  panel.className = "drawer";
+  panel.setAttribute("aria-label", id);
+  panel.dataset.id = id;
+  panel.innerHTML = '<div class="empty">Loading issue…</div>';
+  panel.onclose = () => {
+    document.body.append(document.getElementById("toast")!);
+    panel.remove();
+    if (drawer === panel) drawer = undefined;
+    main.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+  };
+  panel.onclick = e => {
+    if (e.target === panel && e.clientX < panel.getBoundingClientRect().left) panel.close();
+  };
+  drawer = panel;
+  document.body.append(panel);
+  panel.showModal();
+  refreshDrawer();
 }
-function bumpCount(board: Element, status: string, delta: number) {
-  const head = board.querySelector(`.col-body[data-status="${status}"]`)?.previousElementSibling;
-  const c = head?.querySelector(".count");
-  if (c) c.textContent = String(Math.max(0, Number(c.textContent) + delta));
+
+async function refreshDrawer() {
+  const panel = drawer;
+  if (!panel?.open) return;
+  const request = ++drawerGeneration;
+  const issue = await api(`/api/issues/${encodeURIComponent(panel.dataset.id!)}`).catch(() => null);
+  if (!panel.open || panel !== drawer || request !== drawerGeneration) return;
+  if (!issue) {
+    document.body.append(document.getElementById("toast")!);
+    panel.innerHTML = '<div class="empty">Issue unavailable. <button>Close</button></div>';
+    panel.querySelector("button")!.onclick = () => panel.close();
+    return;
+  }
+  const top = panel.querySelector(".content")?.scrollTop ?? 0;
+  const focused = panel.querySelector<HTMLTextAreaElement>("#comment:focus");
+  const toasts = panel.querySelector("#toast");
+  paintIssue(panel, issue, "drawer");
+  if (toasts) panel.append(toasts);
+  panel.querySelector(".content")!.scrollTop = top;
+  if (focused) {
+    const field = panel.querySelector<HTMLTextAreaElement>("#comment")!;
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+  }
 }
 
 // ---------- inbox (cross-workspace) ----------
 async function renderInbox() {
   const issues: (Issue & { workspace: string; workspace_name: string })[] = await api("/api/inbox");
+  if (route().view !== "inbox") return;
+  // A live update from any workspace should preserve the reader's place.
+  const previous = main.querySelector<HTMLElement>("#inbox");
+  const scrollTop = previous?.parentElement?.scrollTop ?? 0;
+  const initialSize = Math.max(100, previous?.querySelectorAll(".inbox-row").length ?? 0);
   main.innerHTML = "";
   main.append(h(`
     <div class="topbar">
@@ -333,24 +255,42 @@ async function renderInbox() {
     return;
   }
   let lastPrio = "";
-  for (const i of issues) {
-    if (i.priority !== lastPrio) {
-      lastPrio = i.priority;
-      box.append(h(`<div class="inbox-group">${prioSvg(i.priority)}<span>${esc(i.priority)}</span></div>`));
+  let offset = 0;
+  const more = document.createElement("button");
+  const renderMore = () => {
+    more.remove();
+    const batch = issues.slice(offset, offset + (offset ? 100 : initialSize));
+    offset += batch.length;
+    for (const i of batch) {
+      if (i.priority !== lastPrio) {
+        lastPrio = i.priority;
+        box.append(h(`<div class="inbox-group">${prioSvg(i.priority)}<span>${esc(i.priority)}</span></div>`));
+      }
+      const claim = i.claimed_by
+        ? `<span class="claim ${isStale(i) ? "stale" : ""}">🔒 ${esc(i.claimed_by)}</span>` : "";
+      const row = h(`
+        <a class="inbox-row" href="#/x/${encodeURIComponent(i.workspace)}/${encodeURIComponent(i.id)}">
+          <span class="ws-badge" title="${esc(i.workspace_name)}">${esc(i.workspace_name)}</span>
+          <span class="key">${esc(i.id)}</span>
+          <span class="ititle">${esc(i.title)}</span>
+          <span class="st-dot" style="background:var(--st-${i.status})" title="${esc(i.status)}"></span>
+          ${i.labels.slice(0, 2).map((l) => `<span class="chip">${esc(l)}</span>`).join("")}
+          ${claim}
+        </a>`);
+      box.append(row);
     }
-    const claim = i.claimed_by
-      ? `<span class="claim ${isStale(i) ? "stale" : ""}">🔒 ${esc(i.claimed_by)}</span>` : "";
-    const row = h(`
-      <a class="inbox-row" href="#/x/${encodeURIComponent(i.workspace)}/${encodeURIComponent(i.id)}">
-        <span class="ws-badge" title="${esc(i.workspace_name)}">${esc(i.workspace_name)}</span>
-        <span class="key">${esc(i.id)}</span>
-        <span class="ititle">${esc(i.title)}</span>
-        <span class="st-dot" style="background:var(--st-${i.status})" title="${esc(i.status)}"></span>
-        ${i.labels.slice(0, 2).map((l) => `<span class="chip">${esc(l)}</span>`).join("")}
-        ${claim}
-      </a>`);
-    box.append(row);
-  }
+    if (offset < issues.length) {
+      more.textContent = `Show more (${issues.length - offset} remaining)`;
+      box.append(more);
+    }
+  };
+  more.addEventListener("click", () => {
+    const firstNewRow = offset;
+    renderMore();
+    box.querySelectorAll<HTMLElement>(".inbox-row")[firstNewRow]?.focus();
+  });
+  renderMore();
+  box.parentElement!.scrollTop = scrollTop;
 }
 
 // Collapse consecutive lease-heartbeat events (same author, "claim renewed")
@@ -419,82 +359,119 @@ async function renderAgents() {
   }
 }
 
-function card(i: Issue): HTMLElement {
-  const el = document.createElement("div");
-  el.className = "card";
-  el.draggable = true;
-  const claim = i.claimed_by
-    ? `<span class="claim ${isStale(i) ? "stale" : ""}" title="${isStale(i) ? "stale lease — claimable" : `lease until ${i.claim_expires_at}`}">🔒 ${esc(i.claimed_by)}</span>`
-    : "";
-  el.innerHTML = `
-    <span class="key">${esc(i.id)}${i.blocked ? chainIcon() : ""}</span>
-    <a class="title" href="#/issue/${encodeURIComponent(i.id)}">${esc(i.title)}</a>
-    <div class="meta">
-      ${prioSvg(i.priority)}
-      ${i.labels.slice(0, 3).map((l) => `<span class="chip ${l === "bug" ? "chip-bug" : ""}">${esc(l)}</span>`).join("")}
-      ${claim}
-    </div>`;
-  el.dataset.id = i.id;
-  el.dataset.status = i.status;
-  el.addEventListener("dragstart", (e) => {
-    e.dataTransfer!.setData("text/amt-issue", i.id);
-    draggedCard = el;
-    el.classList.add("dragging");
+// Dialog forms otherwise close on submit, before the server can reject the
+// write. Keep the entered values and show errors inside the modal.
+function showForm(dlg: HTMLDialogElement, save: (data: FormData) => Promise<void>) {
+  const ws = currentWs;
+  const form = dlg.querySelector("form")!;
+  const error = document.createElement("div");
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  form.querySelector(".dlg-actions")!.before(error);
+  const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
+  const cancel = form.querySelector<HTMLButtonElement>(".cancel")!;
+  cancel.addEventListener("click", () => dlg.close());
+  dlg.addEventListener("cancel", (e) => { if (submit.disabled) e.preventDefault(); });
+  dlg.addEventListener("close", () => dlg.remove());
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (submit.disabled) return;
+    error.hidden = true;
+    const data = new FormData(form);
+    const controls = form.querySelectorAll("input, textarea, select, button");
+    controls.forEach((el) => el.setAttribute("disabled", ""));
+    try {
+      if (currentWs !== ws) throw new Error("The workspace changed. Copy your draft before closing.");
+      await save(data);
+      dlg.close();
+    } catch (e) {
+      error.textContent = e instanceof Error ? e.message : "Could not save. Please try again.";
+      error.hidden = false;
+      controls.forEach((el) => el.removeAttribute("disabled"));
+      submit.focus();
+    }
   });
-  el.addEventListener("dragend", () => { el.classList.remove("dragging"); draggedCard = null; });
-  return el;
+  document.body.appendChild(dlg);
+  dlg.showModal();
 }
-let draggedCard: HTMLElement | null = null;
 
-function issueDialog(status?: string) {
+function issueDialog(status = board.view.status) {
   const dlg = document.createElement("dialog");
   dlg.innerHTML = `
     <div class="dlg-head">New issue</div>
     <form method="dialog">
       <input name="title" placeholder="Issue title" required autofocus />
       <div class="row2">
-        <select name="priority">
-          ${PRIORITIES.map((p) => `<option value="${p}" ${p === "none" ? "selected" : ""}>${p}</option>`).join("")}
+        <select name="priority" aria-label="Priority">
+          ${PRIORITIES.map((p) => `<option value="${p}" ${p === (board.view.priority ?? "none") ? "selected" : ""}>${p}</option>`).join("")}
         </select>
-        <select name="project">
+        <select name="project" aria-label="Project">
           <option value="">no project</option>
-          ${projects.map((p) => `<option value="${esc(p.id)}" ${p.id === boardFilter.project ? "selected" : ""}>${esc(p.title)}</option>`).join("")}
+          ${projects.map((p) => `<option value="${esc(p.id)}" ${p.id === board.view.project ? "selected" : ""}>${esc(p.title)}</option>`).join("")}
         </select>
       </div>
-      <input name="labels" placeholder="labels, comma separated" value="${esc(boardFilter.label ?? "")}" />
+      <input name="assignee" placeholder="Assignee" value="${esc(board.view.assignee ?? "")}" />
+      <input name="labels" placeholder="labels, comma separated" value="${esc(board.view.label ?? "")}" />
       <textarea name="body" placeholder="Description — markdown, [[wikilinks]] and #tags supported"></textarea>
       <div class="dlg-actions">
         <button type="button" class="cancel">Cancel</button>
         <button class="primary" type="submit">Create</button>
       </div>
     </form>`;
-  document.body.appendChild(dlg);
-  dlg.querySelector(".cancel")!.addEventListener("click", () => dlg.close());
-  dlg.addEventListener("close", () => dlg.remove());
-  dlg.querySelector("form")!.addEventListener("submit", async (e) => {
-    const f = new FormData(e.target as HTMLFormElement);
+  showForm(dlg, async (f) => {
     const created: Issue = await post("/api/issues", {
       title: f.get("title"),
       priority: f.get("priority"),
+      assignee: String(f.get("assignee")).trim() || undefined,
       project: f.get("project") || undefined,
       body: f.get("body") || undefined,
       labels: String(f.get("labels") ?? "").split(",").map((s) => s.trim()).filter(Boolean),
     });
-    if (status && status !== "backlog") await patch(`/api/issues/${encodeURIComponent(created.id)}`, { status });
+    if (status && status !== "backlog") {
+      // Creation succeeded. Retrying the whole form would create a duplicate.
+      try {
+        await patch(`/api/issues/${encodeURIComponent(created.id)}`, { status });
+      } catch {
+        toast(`Created ${created.id}. Check its status before trying to move it again.`);
+      }
+    }
     render();
   });
-  dlg.showModal();
 }
 
 // ---------- issue detail ----------
 async function renderIssue(id: string) {
+  const ws = currentWs;
   const i: Issue = await api(`/api/issues/${encodeURIComponent(id)}`);
-  main.innerHTML = "";
-  main.append(h(`
+  if (ws !== currentWs || route().view !== "issue" || route().arg !== id) return;
+  paintIssue(main, i, "full");
+}
+
+function paintIssue(root: HTMLElement, i: Issue, mode: "drawer" | "review" | "full") {
+  const review = mode === "review";
+  const issueUrl = `#/issue/${encodeURIComponent(i.id)}`;
+  const reviewUrl = `#/review/${encodeURIComponent(i.id)}`;
+  const summary = review && reviewSummary(i.activity ?? []);
+  const context = review ? `
+    ${summary ? `<section class="summary-block"><div class="side-heading">${summary.label} · @${esc(summary.comment.author)}</div><div class="prose">${md(summary.comment.body)}</div></section>` : ""}
+    ${i.handoff ? `<details class="context-note"><summary>Handoff · ${esc(i.handoff.title)}</summary><div class="prose">${md(i.handoff.body)}</div></details>` : ""}
+    ${i.decisions?.map(d => `<details class="context-note"><summary>${esc(d.id)} · ${esc(d.title)} · ${esc(d.status)}</summary><div class="prose">${md(d.body || "")}</div></details>`).join("") ?? ""}` : "";
+  const dependencies = (heading: string, refs?: DocRef[]) => !refs?.length ? "" : `
+    <div class="panel-block">
+      <div class="side-heading">${heading}</div>
+      ${refs.map((ref) => `<a class="dependency" href="#/issue/${encodeURIComponent(ref.id)}">
+        <span>${esc(ref.id)}</span> ${esc(ref.title)}</a>`).join("")}
+    </div>`;
+  root.innerHTML = "";
+  root.append(h(`
     <div class="topbar">
-      <a class="crumb" href="#/board">← Board</a>
+      ${mode === "full" ? '<a class="crumb" href="#/board">← Board</a>' : ""}
+      ${review ? '<a class="crumb back-queue" href="#/review">← Queue</a>' : ""}
       <h1>${esc(i.id)}</h1>
       <div class="spacer"></div>
+      ${!review && i.status === "in_review" ? `<a class="review-link" href="${reviewUrl}">Review issue</a>` : ""}
+      ${mode !== "full" ? `<a class="expand-link" href="${issueUrl}" aria-label="Open full issue" title="Open full issue">${icon("expand")}</a>` : ""}
+      ${mode === "drawer" ? `<button id="close-drawer" aria-label="Close issue">${icon("close")}</button>` : ""}
     </div>
     <div class="content">
       <div class="issue-page">
@@ -502,6 +479,7 @@ async function renderIssue(id: string) {
           <div class="issue-key">${esc(i.id)}${i.parent ? ` · sub-issue of <a class="wikilink" href="#/issue/${encodeURIComponent(i.parent)}">${esc(i.parent)}</a>` : ""}</div>
           <h2 class="issue-title">${esc(i.title)}</h2>
           <div class="prose">${i.body?.trim() ? md(i.body) : '<p style="color:var(--text-3)">No description.</p>'}</div>
+          ${context}
           <div class="activity">
             <div class="side-heading">Activity</div>
             <div id="activity"></div>
@@ -513,6 +491,8 @@ async function renderIssue(id: string) {
         </div>
         <div class="side-panel">
           <div class="panel-block" id="fields"></div>
+          ${dependencies("Blocked by", i.blockers)}
+          ${dependencies("Blocks", i.blocks)}
           <div class="panel-block">
             <div class="side-heading">Decisions</div>
             <div id="decisions"></div>
@@ -527,21 +507,27 @@ async function renderIssue(id: string) {
     </div>
   `));
 
-  const fields = main.querySelector("#fields")!;
+  root.querySelector("#close-drawer")?.addEventListener("click", () => drawer?.close());
+  const fields = root.querySelector("#fields")!;
   const fieldRow = (label: string, control: string) =>
     `<div class="field-row"><span class="lbl">${label}</span>${control}</div>`;
   fields.innerHTML =
-    fieldRow("Status", `<select id="f-status">${STATUSES.map((s) =>
+    fieldRow("Status", `<select id="f-status" aria-label="Status">${STATUSES.map((s) =>
       `<option value="${s}" ${s === i.status ? "selected" : ""}>${STATUS_LABEL[s]}</option>`).join("")}</select>`) +
-    fieldRow("Priority", `<select id="f-priority">${PRIORITIES.map((p) =>
+    fieldRow("Priority", `<select id="f-priority" aria-label="Priority">${PRIORITIES.map((p) =>
       `<option ${p === i.priority ? "selected" : ""}>${p}</option>`).join("")}</select>`) +
     fieldRow("Assignee", `<span class="val">${esc(i.assignee ?? "—")}</span>`) +
     fieldRow("Project", `<span class="val">${i.project ? `<a class="wikilink" href="#/doc/${esc(i.project)}">${esc(i.project)}</a>` : "—"}</span>`) +
-    (i.due ? fieldRow("Due", `<span class="val">${i.due}</span>`) : "") +
+    (i.due ? fieldRow("Due", `<span class="val">${esc(i.due)}</span>`) : "") +
     fieldRow("Labels", `<span class="val">${i.labels.map(esc).join(", ") || "—"}</span>`) +
     (i.claimed_by
       ? fieldRow("Claim", `<span class="claim ${isStale(i) ? "stale" : ""}">🔒 ${esc(i.claimed_by)}</span>`)
       : "");
+  if (review) {
+    fields.querySelector<HTMLSelectElement>("#f-status")!.disabled = true;
+    fields.querySelector<HTMLSelectElement>("#f-priority")!.disabled = true;
+    root.querySelector("#decisions")!.parentElement!.hidden = true;
+  }
   fields.querySelector("#f-status")!.addEventListener("change", async (e) => {
     // A refused change (e.g. another agent's live lease, AMT-46) has already
     // toasted; re-render either way so the dropdown shows the real status.
@@ -549,11 +535,11 @@ async function renderIssue(id: string) {
     render();
   });
   fields.querySelector("#f-priority")!.addEventListener("change", async (e) => {
-    await patch(`/api/issues/${encodeURIComponent(i.id)}`, { priority: (e.target as HTMLSelectElement).value });
+    await patch(`/api/issues/${encodeURIComponent(i.id)}`, { priority: (e.target as HTMLSelectElement).value }).catch(() => {});
     render();
   });
 
-  const decisions = main.querySelector("#decisions")!;
+  const decisions = root.querySelector("#decisions")!;
   decisions.innerHTML = i.decisions?.length
     ? i.decisions.map((d) => `
         <div class="decision-item ${d.status}">
@@ -561,15 +547,17 @@ async function renderIssue(id: string) {
           <span class="d-status">${d.status === "superseded" ? `superseded by ${esc(d.superseded_by ?? "")}` : d.status}</span>
         </div>`).join("")
     : '<div class="empty" style="padding:4px 0;text-align:left">No decisions recorded.</div>';
-  main.querySelector("#new-decision")!.addEventListener("click", () => decisionDialog(i));
+  root.querySelector("#new-decision")!.addEventListener("click", () => decisionDialog(i));
 
-  const bl = main.querySelector("#backlinks")!;
-  bl.innerHTML = i.backlinks?.length
-    ? i.backlinks.map((b) =>
+  const bl = root.querySelector("#backlinks")!;
+  const backlinks = i.backlinks?.filter(b => !review || (b.id !== i.handoff?.id && !i.decisions?.some(d => d.id === b.id)));
+  if (review && !backlinks?.length) bl.parentElement!.hidden = true;
+  bl.innerHTML = backlinks?.length
+    ? backlinks.map((b) =>
         `<div class="backlink-item"><span class="key">${esc(b.id)}</span><a href="#/doc/${encodeURIComponent(b.id)}">${esc(b.title)}</a></div>`).join("")
     : '<div class="empty" style="padding:6px 0">Nothing links here yet.</div>';
 
-  const act = main.querySelector("#activity")!;
+  const act = root.querySelector("#activity")!;
   act.innerHTML = compactActivity(i.activity ?? []).map((a) =>
     a.kind === "comment"
       ? `<div class="activity-entry comment"><div><span class="who">@${esc(a.author)}</span>
@@ -581,13 +569,20 @@ async function renderIssue(id: string) {
   // AMT-28: the comment box sits inside #main, so every live update rebuilds
   // it — the draft store is what makes that lossless.
   const commentDraft = draftKey(currentWs, i.id, "comment");
-  bindDraft(main.querySelector("#comment") as HTMLTextAreaElement, commentDraft, localStorage);
-  main.querySelector("#send-comment")!.addEventListener("click", async () => {
-    const ta = main.querySelector("#comment") as HTMLTextAreaElement;
+  bindDraft(root.querySelector("#comment") as HTMLTextAreaElement, commentDraft, localStorage);
+  root.querySelector("#send-comment")!.addEventListener("click", async () => {
+    const ta = root.querySelector("#comment") as HTMLTextAreaElement;
     if (!ta.value.trim()) return;
-    await post(`/api/issues/${encodeURIComponent(i.id)}/comments`, { body: ta.value });
-    clearDraft(commentDraft, localStorage);
-    render();
+    const sent = ta.value;
+    const button = root.querySelector<HTMLButtonElement>("#send-comment")!;
+    button.disabled = true;
+    try {
+      await post(`/api/issues/${encodeURIComponent(i.id)}/comments`, { body: sent });
+      clearDraft(commentDraft, localStorage, sent);
+      render();
+    } catch {
+      button.disabled = false;
+    }
   });
 }
 
@@ -614,11 +609,7 @@ function decisionDialog(issue: Issue) {
         <button class="primary" type="submit">Record</button>
       </div>
     </form>`;
-  document.body.appendChild(dlg);
-  dlg.querySelector(".cancel")!.addEventListener("click", () => dlg.close());
-  dlg.addEventListener("close", () => dlg.remove());
-  dlg.querySelector("form")!.addEventListener("submit", async (e) => {
-    const f = new FormData(e.target as HTMLFormElement);
+  showForm(dlg, async (f) => {
     await post("/api/decisions", {
       issue: issue.id,
       title: f.get("title"),
@@ -628,7 +619,6 @@ function decisionDialog(issue: Issue) {
     });
     render();
   });
-  dlg.showModal();
 }
 
 // ---------- notes ----------
@@ -668,11 +658,7 @@ async function renderNotes(selected?: string) {
           <button class="primary" type="submit">Create</button>
         </div>
       </form>`;
-    document.body.appendChild(dlg);
-    dlg.querySelector(".cancel")!.addEventListener("click", () => dlg.close());
-    dlg.addEventListener("close", () => dlg.remove());
-    dlg.querySelector("form")!.addEventListener("submit", async (e) => {
-      const f = new FormData(e.target as HTMLFormElement);
+    showForm(dlg, async (f) => {
       const doc = await post("/api/notes", {
         title: f.get("title"),
         body: f.get("body") || undefined,
@@ -680,7 +666,6 @@ async function renderNotes(selected?: string) {
       });
       location.hash = `#/notes/${encodeURIComponent(doc.id)}`;
     });
-    dlg.showModal();
   });
 
   if (selected) {
@@ -711,10 +696,10 @@ function renderSearch() {
     <div class="content"><div class="search-page">
       <div class="bar"><input type="search" id="q" placeholder="Search issues, notes, projects… (FTS5, no embeddings)" autofocus /></div>
       <div class="filter-chips" id="chips">
-        <span class="chip on" data-type="">all</span>
-        <span class="chip" data-type="issue">issues</span>
-        <span class="chip" data-type="note">notes</span>
-        <span class="chip" data-type="project">projects</span>
+        <button class="chip on" aria-pressed="true" data-type="">all</button>
+        <button class="chip" aria-pressed="false" data-type="issue">issues</button>
+        <button class="chip" aria-pressed="false" data-type="note">notes</button>
+        <button class="chip" aria-pressed="false" data-type="project">projects</button>
       </div>
       <div id="results"></div>
     </div></div>
@@ -727,7 +712,8 @@ function renderSearch() {
     if (!q.value.trim()) { results.innerHTML = ""; return; }
     const params = new URLSearchParams({ q: q.value });
     if (type) params.set("type", type);
-    const hits: any[] = await api(`/api/search?${params}`);
+    const hits: any[] = await api(`/api/search?${params}`).catch(() => null);
+    if (!hits || params.get("q") !== q.value || (params.get("type") ?? "") !== type) return;
     results.innerHTML = hits.length
       ? hits.map((hit) => `
           <a class="hit" href="#/doc/${encodeURIComponent(hit.id)}">
@@ -744,20 +730,25 @@ function renderSearch() {
   main.querySelector("#chips")!.addEventListener("click", (e) => {
     const chip = (e.target as HTMLElement).closest(".chip") as HTMLElement | null;
     if (!chip) return;
-    main.querySelectorAll("#chips .chip").forEach((c) => c.classList.remove("on"));
-    chip.classList.add("on");
+    main.querySelectorAll("#chips .chip").forEach((c) => {
+      c.classList.toggle("on", c === chip);
+      c.setAttribute("aria-pressed", String(c === chip));
+    });
     type = chip.dataset.type ?? "";
     run();
   });
 }
 
 // ---------- sidebar data + live updates ----------
-async function loadSidebar() {
+async function loadSidebar(initial = false) {
   workspaces = await api("/api/workspaces").catch(() => []);
-  if (workspaces.length && !workspaces.some((w) => w.alias === currentWs)) {
+  if ((initial || !currentWs) && workspaces.length && !workspaces.some((w) => w.alias === currentWs)) {
     currentWs = workspaces[0].alias;
     localStorage.setItem("amt-ws", currentWs);
   }
+  board.setWorkspace(currentWs);
+  const reviewCount = workspaces.find(w => w.alias === currentWs)?.reviews;
+  document.getElementById("review-count")!.textContent = reviewCount ? String(reviewCount) : "";
   const wsList = document.getElementById("ws-list")!;
   wsList.innerHTML = workspaces.map((w) => `
     <a class="project-link ws-link ${w.alias === currentWs ? "active" : ""}" href="#/board" data-ws="${esc(w.alias)}">
@@ -765,23 +756,26 @@ async function loadSidebar() {
     </a>`).join("");
   wsList.querySelectorAll(".ws-link").forEach((el) =>
     el.addEventListener("click", () => {
+      main.replaceChildren(); // remove the previous workspace's write controls immediately
       currentWs = (el as HTMLElement).dataset.ws!;
       localStorage.setItem("amt-ws", currentWs);
-      boardFilter = {};
+      board.setWorkspace(currentWs);
       loadSidebar().then(render);
     }));
-  const ws = await api("/api/workspace").catch(() => null);
-  if (ws) document.getElementById("ws-name")!.textContent = ws.name;
-  projects = await api("/api/projects").catch(() => []);
+  const selected = currentWs;
+  const [ws, nextProjects] = await Promise.all([
+    api("/api/workspace").catch(() => null),
+    api("/api/projects").catch(() => []),
+  ]);
+  if (selected !== currentWs) return;
+  document.getElementById("ws-name")!.textContent = ws?.name ?? selected;
+  projects = nextProjects;
   const list = document.getElementById("project-list")!;
   list.innerHTML = projects.map((p) =>
     `<a class="project-link" href="#/board" data-project="${esc(p.id)}"><span class="dot"></span>${esc(p.title)}</a>`).join("");
   list.querySelectorAll(".project-link").forEach((a) =>
     a.addEventListener("click", () => {
-      // Keep a label filter across projects: "bugs in this project" is the point.
-      boardFilter = { project: (a as HTMLElement).dataset.project, label: boardFilter.label };
-      // Already on the board, the #/board link fires no hashchange: re-render.
-      if (route().view === "board") renderBoard();
+      board.project((a as HTMLElement).dataset.project!);
     }));
 }
 
@@ -809,7 +803,7 @@ function connectSSE() {
       loadSidebar();
       const mine = pending.has(undefined) || pending.has(currentWs);
       pending.clear();
-      if (mine) render();
+      if (mine || route().view === "inbox") render();
     }, wait);
   });
   // A workspace was registered live (e.g. `amt init` elsewhere) — refresh the
@@ -832,7 +826,8 @@ window.addEventListener("keydown", (e) => {
     t instanceof HTMLSelectElement || t.closest?.("dialog") ||
     e.metaKey || e.ctrlKey || e.altKey
   ) return;
-  if (e.key === "b") location.hash = "#/board";
+  if (e.key === "r") location.hash = "#/review";
+  else if (e.key === "b") location.hash = "#/board";
   else if (e.key === "i") location.hash = "#/inbox";
   else if (e.key === "a") location.hash = "#/agents";
   else if (e.key === "g") location.hash = "#/graph";
@@ -848,6 +843,7 @@ function navCommands(): Cmd[] {
   const go = (hash: string) => () => (location.hash = hash);
   return [
     { label: "Go to Board", kind: "nav", run: go("#/board") },
+    { label: "Go to Review queue", kind: "nav", run: go("#/review") },
     { label: "Go to Inbox", kind: "nav", run: go("#/inbox") },
     { label: "Go to Agents", kind: "nav", run: go("#/agents") },
     { label: "Go to Graph", kind: "nav", run: go("#/graph") },
@@ -892,6 +888,7 @@ function openPalette() {
     let docs: Cmd[] = [];
     if (query) {
       const hits: any[] = await api(`/api/search?q=${encodeURIComponent(query)}`).catch(() => []);
+      if (query !== input.value.trim() || !ov.isConnected) return;
       docs = hits.slice(0, 8).map((hit) => ({
         label: `${hit.id}  ${hit.title}`, kind: hit.type,
         run: () => (location.hash = `#/doc/${encodeURIComponent(hit.id)}`),
@@ -1081,11 +1078,46 @@ async function renderDecisions() {
 window.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
-    if (!paletteOpen) openPalette();
+    if (!paletteOpen && !document.querySelector("dialog[open]")) openPalette();
   }
 });
 document.getElementById("cmdk-hint")?.addEventListener("click", openPalette);
 
-window.addEventListener("hashchange", render);
-loadSidebar().then(render);
+const app = document.getElementById("app")!;
+const narrow = matchMedia("(max-width: 760px)");
+const sidebar = document.getElementById("sidebar")!;
+const navOpen = document.getElementById("open-nav")!;
+const navClose = document.getElementById("close-nav")!;
+navOpen.innerHTML = navClose.innerHTML = icon("sidebar");
+function setNav(open: boolean) {
+  app.classList.toggle("nav-open", open);
+  navOpen.setAttribute("aria-expanded", String(open));
+  main.inert = narrow.matches && open;
+  sidebar.inert = !open;
+}
+function toggleNav(open: boolean) {
+  if (!narrow.matches) localStorage.setItem("amt-sidebar", open ? "open" : "collapsed");
+  setNav(open);
+  (open ? navClose : navOpen).focus();
+}
+function resetNav() { setNav(!narrow.matches && localStorage.getItem("amt-sidebar") !== "collapsed"); }
+resetNav();
+narrow.addEventListener("change", () => {
+  resetNav();
+  if (route().view === "review") render();
+});
+navOpen.onclick = () => toggleNav(true);
+navClose.onclick = document.getElementById("nav-shade")!.onclick = () => toggleNav(false);
+sidebar.addEventListener("click", e => {
+  if (narrow.matches && (e.target as Element).closest("a, #cmdk-hint")) setNav(false);
+});
+window.addEventListener("keydown", e => {
+  if (e.key === "Escape" && narrow.matches && main.inert) toggleNav(false);
+});
+window.addEventListener("hashchange", () => {
+  drawer?.close();
+  if (narrow.matches) setNav(false);
+  render();
+});
+loadSidebar(true).then(render);
 connectSSE();

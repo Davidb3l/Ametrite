@@ -10,6 +10,40 @@ break things). Issue keys (`AMT-29`) refer to the project's own Ametrite board.
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-26
+
+This release includes the redesigned board in every Ametrite binary.
+With Bun installed, run `amt serve` to start the board at
+http://localhost:1776. If you already use the login service, run
+`amt serve --install` after upgrading to refresh and restart it.
+
+### Added
+
+- A native Linux ARM64 (glibc) download joins the other four builds.
+- The responsive board adds a list layout, compact density, collapsible
+  navigation and an issue drawer. Closed work is hidden by default (AMT-65).
+- Named views save combined filters, layout and density per workspace
+  in this browser (AMT-66).
+- A human review queue and `amt review` record approvals or requested
+  changes with the status transition. The queue checks for stale submissions
+  and includes linked handoffs and decisions (AMT-67).
+- Issue details link to open blockers and downstream issues. Board and search
+  filters now support keyboard activation and expose selection (AMT-63).
+
+### Fixed
+
+- Issue creation and updates commit dependency changes and fields together.
+  A failed command leaves no partial edges or activity, and repeating
+  `dep add` no longer duplicates events (AMT-49, AMT-58, AMT-59).
+- MCP label filters reject malformed values before a claim and advertise
+  both comma-separated strings and string arrays (AMT-51).
+- The board rejects unknown workspace aliases and avoids counting the same
+  folder twice during automatic discovery (AMT-60, AMT-64).
+- Board and Inbox totals include issues beyond the first 500 per workspace.
+  Inbox also refreshes on changes in other workspaces (AMT-61).
+- Board forms accept Markdown starting with a hyphen, keep drafts on save
+  errors, and preserve newer edits while a comment is sending (AMT-62).
+
 ## [0.5.0] - 2026-10-20
 
 Hardening for fleets that drive `amt` from a foreman. `claim --issue` can no
@@ -301,7 +335,8 @@ running, or it uses another port.
   every request until a restart. The stale connection is reopened and the read
   retried once. (AMT-27; f1ef40b)
 
-[Unreleased]: https://github.com/Davidb3l/Ametrite/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Davidb3l/Ametrite/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/Davidb3l/Ametrite/compare/v0.5.0...v0.5.5
 [0.5.0]: https://github.com/Davidb3l/Ametrite/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/Davidb3l/Ametrite/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Davidb3l/Ametrite/compare/v0.4.0...v0.4.1

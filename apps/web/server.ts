@@ -1,7 +1,7 @@
 // Ametrite web server — one board, every registered workspace.
 // Reads: bun:sqlite per workspace. Writes: shell to `amt`. Zero npm deps.
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, dirname, resolve, basename } from "node:path";
 import { homedir } from "node:os";
 import index from "./index.html";
@@ -26,9 +26,16 @@ function slug(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "workspace";
 }
 
+// Match the registry's canonical roots when a workspace is also discovered
+// through a symlink (including /var -> /private/var on macOS).
+function canonicalRoot(root: string) {
+  try { return realpathSync(root); }
+  catch { return resolve(root); }
+}
+
 function addWorkspace(alias: string, root: string) {
   if (existsSync(join(root, ".ametrite", "ametrite.db")) && !workspaces.has(alias)) {
-    workspaces.set(alias, { alias, root, db: null });
+    workspaces.set(alias, { alias, root: canonicalRoot(root), db: null });
   }
 }
 
@@ -54,11 +61,11 @@ function syncRegistry(): string[] {
 }
 syncRegistry();
 if (process.env.AMT_WORKSPACE) {
-  const root = resolve(process.env.AMT_WORKSPACE);
+  const root = canonicalRoot(process.env.AMT_WORKSPACE);
   const existing = [...workspaces.values()].find((w) => w.root === root);
   if (!existing) addWorkspace(slug(basename(root)), root);
 } else {
-  let dir = process.cwd();
+  let dir = canonicalRoot(process.cwd());
   while (true) {
     if (existsSync(join(dir, ".ametrite", "ametrite.db"))) {
       if (![...workspaces.values()].some((w) => w.root === dir)) {
@@ -77,7 +84,7 @@ if (workspaces.size === 0) {
 }
 const defaultAlias =
   process.env.AMT_WORKSPACE
-    ? [...workspaces.values()].find((w) => w.root === resolve(process.env.AMT_WORKSPACE!))?.alias
+    ? [...workspaces.values()].find((w) => w.root === canonicalRoot(process.env.AMT_WORKSPACE!))?.alias
     : undefined;
 
 function dbOf(ws: Workspace): Database {
@@ -114,20 +121,20 @@ function dbOf(ws: Workspace): Database {
 
 function wsOf(req: Request): Workspace {
   const alias = new URL(req.url).searchParams.get("ws");
-  return (alias && workspaces.get(alias)) || workspaces.get(defaultAlias ?? "") || workspaces.values().next().value!;
+  // Explicit aliases are validated before the handler runs. Only an omitted
+  // workspace may use the default, especially for writes.
+  if (alias !== null) return workspaces.get(alias)!;
+  return workspaces.get(defaultAlias ?? "") ?? workspaces.values().next().value!;
 }
 
 function findAmt(): string {
   if (process.env.AMT_BIN) return process.env.AMT_BIN;
   const repo = dirname(import.meta.dir);
   const exe = process.platform === "win32" ? "amt.exe" : "amt";
-  for (const candidate of [
-    join(dirname(repo), "target", "release", exe),
-    join(dirname(repo), "target", "debug", exe),
-  ]) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return "amt";
+  // A checkout may have an older installed release alongside a fresh dev build.
+  const builds = ["release", "debug"].map(profile => join(dirname(repo), "target", profile, exe))
+    .filter(path => existsSync(path));
+  return builds.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0] ?? "amt";
 }
 const amtBin = findAmt();
 
@@ -173,7 +180,7 @@ function hasBlocks(db: Database): boolean {
   let v = hasBlocksCache.get(db);
   if (v === undefined) {
     v = !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='blocks'").get();
-    hasBlocksCache.set(db, v);
+    if (v) hasBlocksCache.set(db, v); // a live migration may add the table
   }
   return v;
 }
@@ -189,6 +196,9 @@ function issueSelect(db: Database): string {
   SELECT d.doc_id, d.id, d.title, i.status, i.priority, i.project, i.assignee,
          i.parent_id AS parent, i.due, i.claimed_by, i.claim_expires_at,
          d.created_at, d.updated_at,
+         (SELECT json_group_array(tag) FROM (
+            SELECT DISTINCT tag FROM tags WHERE doc_id = d.doc_id ORDER BY tag
+         )) AS labels,
          ${blocked} AS blocked
   FROM documents d JOIN issues i ON i.doc_id = d.doc_id`;
 }
@@ -221,27 +231,55 @@ function listIssues(db: Database, params: URLSearchParams): any[] {
     sql += " AND EXISTS(SELECT 1 FROM tags t WHERE t.doc_id = d.doc_id AND t.tag = lower(?))";
     args.push(params.get("label"));
   }
-  sql += ` ORDER BY ${PRIORITY_RANK}, d.created_at LIMIT 500`;
-  return withLabels(db, db.query(sql).all(...args) as any[]);
+  // Board and Inbox totals depend on the complete set of matching summaries.
+  sql += ` ORDER BY ${PRIORITY_RANK}, d.created_at, d.doc_id`;
+  const rows = db.query(sql).all(...args) as any[];
+  for (const row of rows) {
+    row.labels = JSON.parse(row.labels);
+    delete row.doc_id;
+  }
+  return rows;
 }
 
 function getIssue(db: Database, id: string): any | null {
   const row: any = db.query(`${issueSelect(db)} WHERE d.id = ?`).get(id);
   if (!row) return null;
   const docId = row.doc_id;
-  withLabels(db, [row]);
+  delete row.doc_id;
+  row.labels = JSON.parse(row.labels);
+  if (hasBlocks(db)) {
+    // Match the CLI: only open blockers, but all downstream dependencies.
+    row.blockers = db.query(`
+      SELECT d.id, d.type, d.title FROM blocks b JOIN documents d ON d.id = b.blocker
+      JOIN issues i ON i.doc_id = d.doc_id
+      WHERE b.blocked = ? AND i.status NOT IN ('done','canceled') ORDER BY d.id
+    `).all(row.id);
+    row.blocks = db.query(`
+      SELECT d.id, d.type, d.title FROM blocks b JOIN documents d ON d.id = b.blocked
+      WHERE b.blocker = ? ORDER BY d.id
+    `).all(row.id);
+  }
   row.body = (db.query("SELECT body FROM documents WHERE id = ?").get(id) as any)?.body ?? "";
   row.activity = db
     .query("SELECT seq, at, author, kind, body FROM activity WHERE doc_id = ? ORDER BY seq")
     .all(docId);
   row.backlinks = backlinksOf(db, docId);
-  row.decisions = listDecisions(db, id);
+  row.decisions = listDecisions(db, row.id);
+  if (row.status === "in_review") {
+    row.handoff = db.query(`
+      SELECT d.id, d.title, d.body, d.updated_at FROM links l
+      JOIN documents d ON d.doc_id = l.source_doc_id
+      JOIN tags t ON t.doc_id = d.doc_id AND t.tag = 'handoff'
+      WHERE l.target_doc_id = ? AND d.type = 'note'
+      ORDER BY d.updated_at DESC, d.doc_id DESC LIMIT 1
+    `).get(docId);
+  }
   return row;
 }
 
 function listDecisions(db: Database, issue?: string | null): any[] {
   let sql = `
-    SELECT d.id, d.title, dc.resolves, dc.status, dc.superseded_by, d.created_at
+    SELECT d.id, d.title, ${issue ? "d.body," : ""} dc.resolves, dc.status, dc.superseded_by, d.created_at
     FROM decisions dc JOIN documents d ON d.doc_id = dc.doc_id`;
   const args: any[] = [];
   if (issue) {
@@ -343,7 +381,7 @@ setInterval(() => {
       if (tip < cursors.get(ws.alias)!) cursors.set(ws.alias, tip);
     }
     if (versions.has(ws.alias) && versions.get(ws.alias) !== v) {
-      broadcast("change", `{"ws":"${ws.alias}"}`);
+      broadcast("change", JSON.stringify({ ws: ws.alias }));
       // Push the actual new activity rows so live consumers (R4 event stream)
       // react without re-fetching the whole board. Drain fully — a burst larger
       // than one batch must not be stranded until the next unrelated commit.
@@ -366,7 +404,9 @@ function json(data: any, status = 200): Response {
   return Response.json(data, { status });
 }
 
-const flag = (name: string, v: any): string[] => (v === undefined || v === null ? [] : [`--${name}`, String(v)]);
+// Keep values such as Markdown lists attached to their flag so clap treats
+// leading hyphens as text, even when the value looks like another option.
+const flag = (name: string, v: unknown): string[] => v == null ? [] : [`--${name}=${v}`];
 
 const routes: Record<string, any> = {
     "/": index,
@@ -383,10 +423,10 @@ const routes: Record<string, any> = {
             const meta = Object.fromEntries(
               (dbOf(ws).query("SELECT key, value FROM meta").all() as any[]).map((r) => [r.key, r.value])
             );
-            const open = (dbOf(ws).query(
-              "SELECT COUNT(*) AS n FROM issues WHERE status NOT IN ('done','canceled')"
-            ).get() as any).n;
-            return [{ alias: ws.alias, name: meta.workspace_name, prefix: meta.id_prefix, root: ws.root, open_issues: open }];
+            const counts = dbOf(ws).query(
+              "SELECT COUNT(*) AS open, COUNT(*) FILTER (WHERE status='in_review') AS reviews FROM issues WHERE status NOT IN ('done','canceled')"
+            ).get() as { open: number; reviews: number };
+            return [{ alias: ws.alias, name: meta.workspace_name, prefix: meta.id_prefix, root: ws.root, open_issues: counts.open, reviews: counts.reviews }];
           } catch (e) {
             if (!isDbGoneError(e)) throw e;
             evictDb(ws); // heals it if it's back; stays quietly absent if not
@@ -429,10 +469,10 @@ const routes: Record<string, any> = {
         const b: any = await req.json();
         if (!b.title) return json({ error: "title required" }, 400);
         return amt(wsOf(req), [
-          "issue", "create", "--title", b.title,
+          "issue", "create", ...flag("title", b.title),
           ...flag("body", b.body), ...flag("priority", b.priority),
           ...flag("project", b.project), ...flag("assignee", b.assignee),
-          ...(b.labels ?? []).flatMap((l: string) => ["--label", l]),
+          ...(b.labels ?? []).flatMap((l: string) => flag("label", l)),
         ]);
       },
     },
@@ -449,8 +489,23 @@ const routes: Record<string, any> = {
           ...flag("title", b.title), ...flag("body", b.body),
           ...flag("assignee", b.assignee), ...flag("project", b.project),
           ...flag("due", b.due),
-          ...(b.add_labels ?? []).flatMap((l: string) => ["--add-label", l]),
-          ...(b.remove_labels ?? []).flatMap((l: string) => ["--remove-label", l]),
+          ...(b.add_labels ?? []).flatMap((l: string) => flag("add-label", l)),
+          ...(b.remove_labels ?? []).flatMap((l: string) => flag("remove-label", l)),
+        ]);
+      },
+    },
+    "/api/issues/:id/review": {
+      POST: async (req) => {
+        const b: any = await req.json();
+        if (!["approve", "request-changes"].includes(b?.action) ||
+            typeof b.updated_at !== "string" || !b.updated_at ||
+            !Number.isSafeInteger(b.seq) || b.seq < 0 ||
+            typeof b.comment !== "string" || (b.action === "request-changes" && !b.comment.trim())) {
+          return json({ error: "Provide a review action, issue version and feedback for requested changes." }, 400);
+        }
+        return amt(wsOf(req), [
+          "review", req.params.id, b.action, ...flag("comment", b.comment),
+          ...flag("expected-updated-at", b.updated_at), ...flag("expected-seq", b.seq),
         ]);
       },
     },
@@ -458,7 +513,7 @@ const routes: Record<string, any> = {
       POST: async (req) => {
         const b: any = await req.json();
         if (!b.body) return json({ error: "body required" }, 400);
-        return amt(wsOf(req), ["issue", "comment", req.params.id, "-m", b.body, ...flag("author", b.author)]);
+        return amt(wsOf(req), ["issue", "comment", req.params.id, ...flag("body", b.body), ...flag("author", b.author)]);
       },
     },
     "/api/decisions": {
@@ -467,7 +522,7 @@ const routes: Record<string, any> = {
         const b: any = await req.json();
         if (!b.title || !b.issue) return json({ error: "title and issue required" }, 400);
         return amt(wsOf(req), [
-          "decide", "--issue", b.issue, "--title", b.title,
+          "decide", ...flag("issue", b.issue), ...flag("title", b.title),
           ...flag("body", b.body), ...flag("status", b.status),
           ...flag("supersedes", b.supersedes), ...flag("author", b.author),
         ]);
@@ -489,8 +544,8 @@ const routes: Record<string, any> = {
         const b: any = await req.json();
         if (!b.title) return json({ error: "title required" }, 400);
         return amt(wsOf(req), [
-          "note", "create", "--title", b.title, ...flag("body", b.body),
-          ...(b.tags ?? []).flatMap((t: string) => ["--tag", t]),
+          "note", "create", ...flag("title", b.title), ...flag("body", b.body),
+          ...(b.tags ?? []).flatMap((t: string) => flag("tag", t)),
         ]);
       },
     },
@@ -522,7 +577,7 @@ const routes: Record<string, any> = {
     "/api/agents": (req) => amt(wsOf(req), ["agents"]),
     "/api/stats": (req) => {
       const since = new URL(req.url).searchParams.get("since");
-      return amt(wsOf(req), ["stats", ...(since ? ["--since", since] : [])]);
+      return amt(wsOf(req), ["stats", ...flag("since", since)]);
     },
     "/api/events": (req) => {
       // REST catch-up: `?since=<cursor>` returns the events after that cursor as
@@ -605,7 +660,7 @@ function evictDb(ws: Workspace) {
     const now = Date.now();
     if ((lastRecoveryBroadcast.get(ws.alias) ?? 0) + 5000 < now) {
       lastRecoveryBroadcast.set(ws.alias, now);
-      broadcast("change", `{"ws":"${ws.alias}"}`);
+      broadcast("change", JSON.stringify({ ws: ws.alias }));
     }
   } catch {
     try {
@@ -652,14 +707,24 @@ for (const [path, entry] of Object.entries(routes)) {
 // "/" is the static page bundle and carries no workspace data.
 for (const [path, entry] of Object.entries(routes)) {
   if (path === "/") continue;
+  const wrap = (handler: (req: any) => any) => guarded((req) => {
+    // Aggregate views must still work when a saved workspace disappears.
+    if (path !== "/api/workspaces" && path !== "/api/inbox") {
+      const alias = new URL(req.url).searchParams.get("ws");
+      if (alias !== null && !workspaces.has(alias)) {
+        return json({ error: `Unknown workspace “${alias}”. Select a workspace in the sidebar.` }, 404);
+      }
+    }
+    return handler(req);
+  }, PORT);
   let wrapped = 0;
   if (typeof entry === "function") {
-    routes[path] = guarded(entry, PORT);
+    routes[path] = wrap(entry);
     wrapped++;
   } else if (entry && typeof entry === "object") {
     for (const [method, h] of Object.entries(entry)) {
       if (typeof h === "function") {
-        entry[method] = guarded(h as any, PORT);
+        entry[method] = wrap(h as any);
         wrapped++;
       }
     }

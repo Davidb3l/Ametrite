@@ -90,6 +90,9 @@ Rules:
 4. Put durable knowledge in **notes**, and always wikilink: mention `[[AMT-7]]` in the note body so the graph connects work ↔ knowledge.
 5. Release when done: `amt release AMT-7 --agent $AMT_AGENT --status in_review -m "what I did"`.
    Use `in_review` unless you actually verified the work end-to-end (then `done`).
+   The board's Review queue shows your release comment and latest linked handoff.
+   Reviewers can approve with `amt review AMT-7 approve` or return an issue to
+   Todo with `amt review AMT-7 request-changes -m "feedback"`.
 6. Never touch issues claimed by other agents. If you find new work, create a new issue.
 7. Requeue cooldown: `claim` will not re-serve you an issue you released within the last
    hour (`--cooldown`, default 3600s), so release-to-todo loops move on to fresh work.

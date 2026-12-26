@@ -97,6 +97,21 @@ enum Cmd {
         #[arg(long)]
         no_cooldown: bool,
     },
+    /// Approve submitted work (done) or request changes (todo with feedback)
+    Review {
+        id: String,
+        #[arg(value_enum)]
+        action: store::ReviewAction,
+        /// Review feedback (required for request-changes)
+        #[arg(long, short = 'm', default_value = "")]
+        comment: String,
+        /// Refuse a stale review, paired with --expected-seq
+        #[arg(long, requires = "expected_seq")]
+        expected_updated_at: Option<String>,
+        /// Last activity sequence seen by the reviewer (0 if empty)
+        #[arg(long, requires = "expected_updated_at")]
+        expected_seq: Option<i64>,
+    },
     /// Record a decision that resolves an issue (ADR-for-agents)
     Decide {
         /// Issue key this decision resolves (required — decisions attach to work)
@@ -1037,17 +1052,7 @@ fn run(cli: Cli) -> Result<()> {
                     blocked_by,
                     blocks,
                 } => {
-                    // Validate dependency targets up front: create_issue and
-                    // add_block are separate transactions, so a bad --blocks /
-                    // --blocked-by key would otherwise leave an orphan issue
-                    // behind after the command exits non-zero. A brand-new issue
-                    // can't cycle or self-block, so existence is the only risk.
-                    let me = actor.clone();
-                    for b in blocked_by.iter().chain(blocks) {
-                        store::get_issue(&conn, b)
-                            .map_err(|_| amt::error::msg(format!("no issue '{b}' to depend on")))?;
-                    }
-                    let issue = store::create_issue(
+                    let issue = store::create_issue_with_dependencies(
                         &mut conn,
                         store::NewIssue {
                             title: title.clone(),
@@ -1058,15 +1063,11 @@ fn run(cli: Cli) -> Result<()> {
                             assignee: assignee.clone(),
                             parent: parent.clone(),
                             due: due.clone(),
-                            author: me.clone(),
+                            author: actor.clone(),
                         },
+                        blocked_by,
+                        blocks,
                     )?;
-                    for b in blocked_by {
-                        store::add_block(&mut conn, b, &issue.id, &me)?;
-                    }
-                    for b in blocks {
-                        store::add_block(&mut conn, &issue.id, b, &me)?;
-                    }
                     let issue = store::get_issue(&conn, &issue.id)?;
                     if cli.json {
                         print_json(&issue);
@@ -1148,22 +1149,7 @@ fn run(cli: Cli) -> Result<()> {
                         v.as_ref()
                             .map(|s| if s.is_empty() { None } else { Some(s.clone()) })
                     };
-                    let me = actor.clone();
-                    // A status change another agent's live lease forbids must
-                    // fail before the edges below commit (AMT-46).
-                    if let Some(s) = status {
-                        store::check_status_change(&conn, id, s, &me, *force)?;
-                    }
-                    // Apply dependency edges first: add_block validates target
-                    // existence, self-blocks, and cycles, so a bad --blocks /
-                    // --blocked-by aborts before any field change is committed.
-                    for b in blocked_by {
-                        store::add_block(&mut conn, b, id, &me)?;
-                    }
-                    for b in blocks {
-                        store::add_block(&mut conn, id, b, &me)?;
-                    }
-                    store::update_issue(
+                    store::update_issue_with_dependencies(
                         &mut conn,
                         id,
                         store::IssuePatch {
@@ -1179,7 +1165,9 @@ fn run(cli: Cli) -> Result<()> {
                             remove_labels: remove_labels.clone(),
                             force: *force,
                         },
-                        &me,
+                        &actor,
+                        blocked_by,
+                        blocks,
                     )?;
                     let issue = store::get_issue(&conn, id)?;
                     if cli.json {
@@ -1401,6 +1389,29 @@ fn run(cli: Cli) -> Result<()> {
                 print_json(&issue);
             } else {
                 println!("released {}", issue_line(&issue));
+            }
+            Ok(())
+        }
+        Cmd::Review {
+            id,
+            action,
+            comment,
+            expected_updated_at,
+            expected_seq,
+        } => {
+            let mut conn = open_workspace(&cli.workspace)?;
+            let issue = store::review_issue(
+                &mut conn,
+                &id,
+                action,
+                &comment,
+                &actor,
+                expected_updated_at.as_deref().zip(expected_seq),
+            )?;
+            if cli.json {
+                print_json(&issue);
+            } else {
+                println!("reviewed {}", issue_line(&issue));
             }
             Ok(())
         }
