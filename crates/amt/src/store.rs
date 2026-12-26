@@ -159,9 +159,8 @@ fn lease_refusal(id: &str, holder: &str, expires: &str) -> crate::error::Error {
     ))
 }
 
-/// Would `update_issue` refuse this status change by `author`? Lets a caller
-/// that does other writes first (the CLI's dependency edges) check before any
-/// of them commit, so a refused update leaves nothing behind (AMT-46).
+/// Preview the lease check for a status change. The write must still enforce
+/// the lease inside its transaction.
 pub fn check_status_change(
     conn: &Connection,
     key: &str,
@@ -316,6 +315,17 @@ fn load_issue(conn: &Connection, key: &str, full: bool) -> Result<Issue> {
 }
 
 pub fn create_issue(conn: &mut Connection, ni: NewIssue) -> Result<Issue> {
+    create_issue_with_dependencies(conn, ni, &[], &[])
+}
+
+/// Create the issue and all its edges together. Two individually valid
+/// edges can close a cycle through the new issue.
+pub fn create_issue_with_dependencies(
+    conn: &mut Connection,
+    ni: NewIssue,
+    blocked_by: &[String],
+    blocks: &[String],
+) -> Result<Issue> {
     if !valid_priority(&ni.priority) {
         return Err(msg(format!(
             "invalid priority '{}' (one of {:?})",
@@ -362,6 +372,7 @@ pub fn create_issue(conn: &mut Connection, ni: NewIssue) -> Result<Issue> {
     refresh_body_derived(&tx, doc_id, &ni.body)?;
     resolve_dangling(&tx, doc_id, &key, &ni.title)?;
     append_activity(&tx, doc_id, &ni.author, "event", "created")?;
+    add_dependencies(&tx, &key, blocked_by, blocks, &ni.author)?;
     tx.commit()?;
     load_issue(conn, &key, false)
 }
@@ -433,9 +444,86 @@ pub fn update_issue(
     patch: IssuePatch,
     author: &str,
 ) -> Result<Issue> {
+    update_issue_with_dependencies(conn, key, patch, author, &[], &[])
+}
+
+pub fn update_issue_with_dependencies(
+    conn: &mut Connection,
+    key: &str,
+    patch: IssuePatch,
+    author: &str,
+    blocked_by: &[String],
+    blocks: &[String],
+) -> Result<Issue> {
+    let tx = immediate(conn)?;
+    // Closing an issue must see its new dependents when emitting unblock events.
+    add_dependencies(&tx, key, blocked_by, blocks, author)?;
+    let before = load_issue(&tx, key, true)?;
+    apply_issue_patch(&tx, &before, patch, author)?;
+    tx.commit()?;
+    load_issue(conn, key, false)
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum ReviewAction {
+    Approve,
+    RequestChanges,
+}
+
+/// A review applies to the submitted issue the reviewer actually saw. Check
+/// its status and optional revision under the same lock as the two writes.
+pub fn review_issue(
+    conn: &mut Connection,
+    key: &str,
+    action: ReviewAction,
+    feedback: &str,
+    author: &str,
+    expected: Option<(&str, i64)>,
+) -> Result<Issue> {
+    let feedback = feedback.trim();
+    let (status, verdict) = match action {
+        ReviewAction::Approve => ("done", "Approved"),
+        ReviewAction::RequestChanges if feedback.is_empty() => {
+            return Err(msg(
+                "Describe the changes needed before returning this issue.",
+            ));
+        }
+        ReviewAction::RequestChanges => ("todo", "Changes requested"),
+    };
     let tx = immediate(conn)?;
     let before = load_issue(&tx, key, true)?;
-    let doc_id = doc_id_of(&tx, &before.id)?;
+    if before.status != "in_review" {
+        return Err(msg(format!("{} is no longer in review.", before.id)));
+    }
+    if let Some((updated, seq)) = expected {
+        if before.updated_at != updated || before.activity.last().map_or(0, |a| a.seq) != seq {
+            return Err(msg(
+                "This issue has changed. Close the dialog and review the latest version.",
+            ));
+        }
+    }
+    let body = if feedback.is_empty() {
+        verdict.to_string()
+    } else {
+        format!("{verdict}\n\n{feedback}")
+    };
+    append_activity(&tx, doc_id_of(&tx, &before.id)?, author, "comment", &body)?;
+    let patch = IssuePatch {
+        status: Some(status.into()),
+        ..Default::default()
+    };
+    apply_issue_patch(&tx, &before, patch, author)?;
+    tx.commit()?;
+    load_issue(conn, key, false)
+}
+
+fn apply_issue_patch(
+    tx: &Transaction<'_>,
+    before: &Issue,
+    patch: IssuePatch,
+    author: &str,
+) -> Result<()> {
+    let doc_id = doc_id_of(tx, &before.id)?;
 
     if let Some(status) = &patch.status {
         if !valid_status(status) {
@@ -449,7 +537,7 @@ pub fn update_issue(
             // with `release --force`). Leaving in_progress ends the lease — a
             // status change used to leave it behind, so done issues still
             // counted as claimed.
-            let now = db::now(&tx)?;
+            let now = db::now(tx)?;
             let mut displaced: Option<&str> = None;
             if let (Some(holder), Some(expires)) = (&before.claimed_by, &before.claim_expires_at) {
                 if holder != author && *expires >= now {
@@ -489,10 +577,10 @@ pub fn update_issue(
                     None => format!("status: {} → {}", before.status, status),
                 }
             };
-            append_activity(&tx, doc_id, author, "event", &event)?;
+            append_activity(tx, doc_id, author, "event", &event)?;
             // Closing this issue may free dependents whose last blocker it was.
             if is_terminal(status) && !is_terminal(&before.status) {
-                emit_unblock_events(&tx, &before.id, author)?;
+                emit_unblock_events(tx, &before.id, author)?;
             }
         }
     }
@@ -508,7 +596,7 @@ pub fn update_issue(
                 params![priority, doc_id],
             )?;
             append_activity(
-                &tx,
+                tx,
                 doc_id,
                 author,
                 "event",
@@ -522,7 +610,7 @@ pub fn update_issue(
             params![assignee, doc_id],
         )?;
         append_activity(
-            &tx,
+            tx,
             doc_id,
             author,
             "event",
@@ -541,7 +629,7 @@ pub fn update_issue(
     }
     if let Some(parent) = &patch.parent {
         if let Some(p) = parent {
-            doc_id_of(&tx, p).map_err(|_| msg(format!("parent issue '{p}' not found")))?;
+            doc_id_of(tx, p).map_err(|_| msg(format!("parent issue '{p}' not found")))?;
         }
         tx.execute(
             "UPDATE issues SET parent_id = ?1 WHERE doc_id = ?2",
@@ -559,14 +647,14 @@ pub fn update_issue(
             "UPDATE documents SET title = ?1 WHERE doc_id = ?2",
             params![title, doc_id],
         )?;
-        resolve_dangling(&tx, doc_id, &before.id, title)?;
+        resolve_dangling(tx, doc_id, &before.id, title)?;
     }
     if let Some(body) = &patch.body {
         tx.execute(
             "UPDATE documents SET body = ?1 WHERE doc_id = ?2",
             params![body, doc_id],
         )?;
-        refresh_body_derived(&tx, doc_id, body)?;
+        refresh_body_derived(tx, doc_id, body)?;
     }
     for label in split_labels(&patch.add_labels) {
         tx.execute(
@@ -582,9 +670,8 @@ pub fn update_issue(
             params![doc_id, label],
         )?;
     }
-    touch(&tx, doc_id)?;
-    tx.commit()?;
-    load_issue(conn, key, false)
+    touch(tx, doc_id)?;
+    Ok(())
 }
 
 pub fn add_comment(conn: &mut Connection, id: &str, author: &str, body: &str) -> Result<()> {
@@ -1388,39 +1475,57 @@ fn emit_unblock_events(conn: &Connection, blocker_key: &str, agent: &str) -> Res
 /// Add a `blocker` → `blocked` dependency edge. Both must be existing issues.
 /// Rejects self-blocks and any edge that would introduce a cycle. Idempotent.
 pub fn add_block(conn: &mut Connection, blocker: &str, blocked: &str, agent: &str) -> Result<()> {
+    let tx = immediate(conn)?;
+    add_block_in_tx(&tx, blocker, blocked, agent)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn add_dependencies(
+    tx: &Transaction<'_>,
+    key: &str,
+    blocked_by: &[String],
+    blocks: &[String],
+    agent: &str,
+) -> Result<()> {
+    for blocker in blocked_by {
+        add_block_in_tx(tx, blocker, key, agent)?;
+    }
+    for blocked in blocks {
+        add_block_in_tx(tx, key, blocked, agent)?;
+    }
+    Ok(())
+}
+
+fn add_block_in_tx(tx: &Transaction<'_>, blocker: &str, blocked: &str, agent: &str) -> Result<()> {
     if blocker.eq_ignore_ascii_case(blocked) {
         return Err(msg("an issue cannot block itself"));
     }
-    let tx = immediate(conn)?;
-    let (bk, blocker_doc) = issue_key_and_doc(&tx, blocker)?;
-    let (bd, blocked_doc) = issue_key_and_doc(&tx, blocked)?;
+    let (bk, blocker_doc) = issue_key_and_doc(tx, blocker)?;
+    let (bd, blocked_doc) = issue_key_and_doc(tx, blocked)?;
     // Adding blocker→blocked closes a cycle iff blocker is already reachable
     // from blocked along existing edges.
-    if reaches(&tx, &bd, &bk)? {
+    if reaches(tx, &bd, &bk)? {
         return Err(msg(format!(
             "'{bk}' blocks '{bd}' would create a dependency cycle"
         )));
     }
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT OR IGNORE INTO blocks(blocker, blocked) VALUES (?1, ?2)",
         params![bk, bd],
     )?;
+    if inserted == 0 {
+        return Ok(());
+    }
     append_activity(
-        &tx,
+        tx,
         blocked_doc,
         agent,
         "event",
         &format!("blocked by [[{bk}]]"),
     )?;
-    append_activity(
-        &tx,
-        blocker_doc,
-        agent,
-        "event",
-        &format!("blocks [[{bd}]]"),
-    )?;
-    touch(&tx, blocked_doc)?;
-    tx.commit()?;
+    append_activity(tx, blocker_doc, agent, "event", &format!("blocks [[{bd}]]"))?;
+    touch(tx, blocked_doc)?;
     Ok(())
 }
 

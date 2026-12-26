@@ -4363,3 +4363,62 @@ fn list_docs_filters_by_tag_including_non_ascii() {
         1
     );
 }
+
+#[test]
+fn reviews_guard_the_submission_and_record_feedback_with_the_transition() {
+    use store::ReviewAction::{Approve, RequestChanges};
+    let (_dir, mut conn) = workspace();
+    let id = "AMT-1";
+    store::create_issue(&mut conn, new_issue("Check me", "", "medium")).unwrap();
+    store::create_issue(&mut conn, new_issue("Next", "", "low")).unwrap();
+    store::add_block(&mut conn, id, "AMT-2", "dev").unwrap();
+    assert!(store::review_issue(&mut conn, id, Approve, "", "op", None).is_err());
+    let submit = |conn: &mut Connection| {
+        store::release_issue(
+            conn,
+            id,
+            "dev",
+            "in_review",
+            Some("Ready"),
+            Default::default(),
+        )
+        .unwrap();
+        store::get_issue(conn, id).unwrap()
+    };
+    let issue = submit(&mut conn);
+    let version = Some((
+        issue.updated_at.as_str(),
+        issue.activity.last().unwrap().seq,
+    ));
+    assert!(store::review_issue(&mut conn, id, RequestChanges, " ", "op", version).is_err());
+    store::add_comment(&mut conn, id, "dev", "New evidence").unwrap();
+    assert!(store::review_issue(&mut conn, id, Approve, "", "op", version).is_err());
+    let unchanged = store::get_issue(&conn, id).unwrap();
+    assert_eq!(unchanged.status, "in_review");
+    assert_eq!(unchanged.activity.len(), issue.activity.len() + 1);
+    let result =
+        store::review_issue(&mut conn, id, RequestChanges, "Add tests", "op", None).unwrap();
+    assert_eq!(result.status, "todo");
+    let issue = submit(&mut conn);
+    assert!(issue
+        .activity
+        .iter()
+        .any(|a| a.author == "op" && a.body == "Changes requested\n\nAdd tests"));
+    let version = Some((
+        issue.updated_at.as_str(),
+        issue.activity.last().unwrap().seq,
+    ));
+    let done = store::review_issue(&mut conn, id, Approve, "Looks good", "op", version).unwrap();
+    assert_eq!(done.status, "done");
+    assert!(store::blockers_of(&conn, "AMT-2").unwrap().is_empty());
+    assert!(store::review_issue(&mut conn, id, Approve, "", "op", version).is_err());
+    let issue = store::get_issue(&conn, id).unwrap();
+    assert_eq!(
+        issue
+            .activity
+            .iter()
+            .filter(|a| a.body.starts_with("Approved"))
+            .count(),
+        1
+    );
+}

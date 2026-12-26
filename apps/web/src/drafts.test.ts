@@ -62,7 +62,7 @@ test("posting clears the draft so it cannot ghost back", () => {
   const el = fakeField();
   bindDraft(el, key, store);
   el.type("shipping it");
-  clearDraft(key, store);
+  clearDraft(key, store, el.value);
   const rerendered = fakeField();
   bindDraft(rerendered, key, store);
   expect(rerendered.value).toBe("");
@@ -72,4 +72,11 @@ test("draft keys are scoped by workspace and document", () => {
   expect(draftKey("carbillpro", "CBP-31", "comment")).toBe("amt-draft-carbillpro-CBP-31-comment");
   expect(draftKey("", "AMT-1", "comment")).toBe("amt-draft-default-AMT-1-comment");
   expect(draftKey("a", "X-1", "comment")).not.toBe(draftKey("b", "X-1", "comment"));
+});
+
+test("an older comment finishing cannot clear newer edits", () => {
+  const store = fakeStore();
+  store.setItem("comment", "still typing");
+  clearDraft("comment", store, "sent");
+  expect(store.getItem("comment")).toBe("still typing");
 });

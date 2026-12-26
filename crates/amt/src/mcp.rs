@@ -144,10 +144,20 @@ fn strings(args: &Value, key: &str) -> Vec<String> {
 /// strings (other list args in this API are arrays, so agents send both —
 /// silently dropping an array `not_label` would claim the very work it
 /// excludes). Normalized like label writes; absent or empty = no filter.
-fn labels_arg(args: &Value, key: &str) -> Vec<String> {
+fn labels_arg(args: &Value, key: &str) -> std::result::Result<Vec<String>, String> {
+    let invalid = || format!("'{key}' must be a string or an array of strings");
     match args.get(key) {
-        Some(Value::Array(_)) => store::split_labels(&strings(args, key)),
-        _ => store::split_labels(&[opt_s(args, key).unwrap_or_default()]),
+        None => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(store::split_labels(&[s])),
+        Some(Value::Array(values)) => {
+            let labels = values
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(invalid)?;
+            Ok(store::split_labels(&labels))
+        }
+        _ => Err(invalid()),
     }
 }
 
@@ -211,8 +221,8 @@ fn handle_call(conn: &mut Connection, id: Value, params: &Value) -> Value {
                 status: opt_s(&args, "status").map(|s| vec![s]).unwrap_or_default(),
                 assignee: opt_s(&args, "assignee"),
                 project: opt_s(&args, "project"),
-                labels: labels_arg(&args, "label"),
-                not_labels: labels_arg(&args, "not_label"),
+                labels: try_arg!(labels_arg(&args, "label")),
+                not_labels: try_arg!(labels_arg(&args, "not_label")),
                 claimed: args.get("claimed").and_then(|v| v.as_bool()),
                 claimed_by: opt_s(&args, "claimed_by"),
                 not_claimed_by: None,
@@ -267,8 +277,8 @@ fn handle_call(conn: &mut Connection, id: Value, params: &Value) -> Value {
                 }
             }
             let project = opt_s(&args, "project");
-            let labels = labels_arg(&args, "label");
-            let not_labels = labels_arg(&args, "not_label");
+            let labels = try_arg!(labels_arg(&args, "label"));
+            let not_labels = try_arg!(labels_arg(&args, "not_label"));
             let filter = store::ClaimFilter {
                 stages: if stages.is_empty() {
                     None
@@ -624,6 +634,7 @@ fn tool_defs() -> Vec<Value> {
     let s = |d: &str| json!({ "type": "string", "description": d });
     let i = |d: &str| json!({ "type": "integer", "description": d });
     let b = |d: &str| json!({ "type": "boolean", "description": d });
+    let labels = |d: &str| json!({ "type": ["string", "array"], "items": { "type": "string" }, "description": d });
     let arr = |d: &str| json!({ "type": "array", "items": { "type": "string" }, "description": d });
     let status = json!({ "type": "string", "enum": ["backlog","todo","in_progress","in_review","done","canceled"] });
     let priority = json!({ "type": "string", "enum": ["urgent","high","medium","low","none"] });
@@ -637,8 +648,8 @@ fn tool_defs() -> Vec<Value> {
             &["title"]),
         tool("list_issues", "List issues with filters. Excludes done/canceled unless include_closed.",
             json!({ "status": status, "assignee": s("Filter by assignee"), "project": s("Filter by project slug"),
-                    "label": s("Only issues with ALL of these labels: a comma-separated string ('bug,ui') or an array"),
-                    "not_label": s("Exclude issues with ANY of these labels: a comma-separated string or an array"),
+                    "label": labels("Only issues with ALL of these labels: a comma-separated string ('bug,ui') or an array"),
+                    "not_label": labels("Exclude issues with ANY of these labels: a comma-separated string or an array"),
                     "claimed": b("Filter by claimed state"),
                     "claimed_by": s("Only issues currently claimed by this agent"),
                     "include_closed": b("Include done/canceled"), "limit": i("Max results (default 50)") }),
@@ -648,8 +659,8 @@ fn tool_defs() -> Vec<Value> {
         tool("claim_next_issue", "Atomically claim the highest-priority claimable issue (todo/backlog, unclaimed or expired lease). Sets status to in_progress with a lease. Race-free across agents. When nothing is claimable, returns {claimed:false} with a reason, counts, and retry_after.",
             json!({ "agent": s("Your agent name (required for meaningful attribution)"),
                     "project": s("Only from this project"),
-                    "label": s("Only issues with ALL of these labels: a comma-separated string or an array"),
-                    "not_label": s("Never issues with ANY of these labels: a comma-separated string or an array, e.g. 'question,owner'"),
+                    "label": labels("Only issues with ALL of these labels: a comma-separated string or an array"),
+                    "not_label": labels("Never issues with ANY of these labels: a comma-separated string or an array, e.g. 'question,owner'"),
                     "peek": b("Report the best claimable issue WITHOUT taking a lease or writing activity; result has 'peek': true"),
                     "stages": arr("Restrict claimable stages (subset of ['backlog','todo']); default both"),
                     "from": s("Comma-list alternative to stages, e.g. 'todo,backlog'"),
@@ -730,4 +741,30 @@ fn tool_defs() -> Vec<Value> {
         tool("get_commits", "List git commits that reference an issue key (via `git log --grep`). Returns {id, commits:[{hash, subject}]}. Empty when the workspace isn't inside a git repo.",
             json!({ "id": s("Issue key, e.g. AMT-7") }), &["id"]),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_filters_match_schema_and_reject_bad_inputs_before_database_access() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tools = tool_defs();
+        for name in ["claim_next_issue", "list_issues"] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            for key in ["label", "not_label"] {
+                let schema = &tool["inputSchema"]["properties"][key];
+                assert_eq!(schema["type"], json!(["string", "array"]));
+                assert_eq!(schema["items"]["type"], "string");
+                for bad in [json!(5), json!(null), json!(["bug", false])] {
+                    let params = json!({"name":name, "arguments":{(key):bad,"agent":"test"}});
+                    let result = handle_call(&mut conn, json!(1), &params);
+                    assert_eq!(result["result"]["isError"], true);
+                    let message = result["result"]["content"][0]["text"].as_str().unwrap();
+                    assert!(message.contains(key), "{message}");
+                }
+            }
+        }
+    }
 }

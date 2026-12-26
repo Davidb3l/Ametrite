@@ -156,6 +156,19 @@ const EMBEDDED_WEB_APP: &[(&str, &str)] = &[
         "package.json",
         include_str!("../../../apps/web/package.json"),
     ),
+    ("src/ui.ts", include_str!("../../../apps/web/src/ui.ts")),
+    (
+        "src/views.ts",
+        include_str!("../../../apps/web/src/views.ts"),
+    ),
+    (
+        "src/board.ts",
+        include_str!("../../../apps/web/src/board.ts"),
+    ),
+    (
+        "src/review.ts",
+        include_str!("../../../apps/web/src/review.ts"),
+    ),
     ("src/app.ts", include_str!("../../../apps/web/src/app.ts")),
     ("src/time.ts", include_str!("../../../apps/web/src/time.ts")),
     (

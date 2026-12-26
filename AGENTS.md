@@ -37,6 +37,8 @@ This workspace is shared between humans and AI agents. Follow this etiquette.
 6. **Release**: `release_issue` with a final status — `in_review` if a human should look,
    `done` if verified — and a closing comment describing what you did (this IS your
    summary comment; don't post a duplicate one).
+   The human Review queue shows the release comment with linked handoffs and decisions.
+   Approval moves an issue to `done`. Requested changes return it to `todo` with feedback.
 7. **Cooldown**: `claim_next_issue` won't re-serve you an issue you released within the
    last hour, so loops that release to `todo` naturally move on to fresh work.
 8. **Hand off**: before you stop, leave a handoff note (below). Step 0 of the next
