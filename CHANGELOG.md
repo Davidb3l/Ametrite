@@ -19,6 +19,7 @@ http://localhost:1776. If you already use the login service, run
 
 ### Added
 
+- A native Linux ARM64 (glibc) download joins the other four builds.
 - The responsive board adds a list layout, compact density, collapsible
   navigation and an issue drawer. Closed work is hidden by default (AMT-65).
 - Named views save combined filters, layout and density per workspace
