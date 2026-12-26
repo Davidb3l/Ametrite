@@ -10,6 +10,13 @@ break things). Issue keys (`AMT-29`) refer to the project's own Ametrite board.
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-26
+
+This release includes the redesigned board in every Ametrite binary.
+With Bun installed, run `amt serve` to start the board at
+http://localhost:1776. If you already use the login service, run
+`amt serve --install` after upgrading to refresh and restart it.
+
 ### Added
 
 - The responsive board adds a list layout, compact density, collapsible
@@ -327,7 +334,8 @@ running, or it uses another port.
   every request until a restart. The stale connection is reopened and the read
   retried once. (AMT-27; f1ef40b)
 
-[Unreleased]: https://github.com/Davidb3l/Ametrite/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Davidb3l/Ametrite/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/Davidb3l/Ametrite/compare/v0.5.0...v0.5.5
 [0.5.0]: https://github.com/Davidb3l/Ametrite/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/Davidb3l/Ametrite/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Davidb3l/Ametrite/compare/v0.4.0...v0.4.1
